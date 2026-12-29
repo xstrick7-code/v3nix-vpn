@@ -1,0 +1,171 @@
+# V3NIX VPN - a modified build of Arman VPN (GPL-3.0)
+# https://github.com/armanlife/arman-vpn-client
+# Put this file in your fork at .github/workflows/v3nix.yml
+name: Build V3NIX VPN
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    env:
+      FLUTTER_VERSION: 3.50.2
+      GOMOBILE_VERSION: v0.0.0-20260908204917-8b95e45f8d3e
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rebrand to V3NIX VPN
+        shell: python
+        run: |
+          import os, pathlib, re, subprocess, sys
+          subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--break-system-packages', 'pillow'], check=True)
+          from PIL import Image, ImageDraw
+          P = pathlib.Path
+          repo = os.environ['GITHUB_REPOSITORY']
+
+          def edit(path, old, new):
+              p = P(path); t = p.read_text(encoding='utf-8')
+              if old not in t:
+                  sys.exit(f'{path}: "{old}" not found (the upstream code changed)')
+              p.write_text(t.replace(old, new), encoding='utf-8')
+
+          # 1) name
+          count = 0
+          for root in ('app/lib', 'app/android/app/src'):
+              for p in P(root).rglob('*'):
+                  if p.suffix in ('.dart', '.arb', '.xml', '.kt'):
+                      t = p.read_text(encoding='utf-8')
+                      if 'Arman VPN' in t:
+                          p.write_text(t.replace('Arman VPN', 'V3NIX VPN'), encoding='utf-8')
+                          count += 1
+          print('renamed in', count, 'files')
+
+          # 2) package id: installs beside the original app
+          edit('app/android/app/build.gradle.kts',
+               'applicationId = "com.arman.firefoxvpn"', 'applicationId = "com.v3nix.vpn"')
+
+          # 3) updates and source link: this repository, not the original
+          info = 'app/lib/app_info.dart'
+          edit(info, "'armanlife/arman-vpn-client'", f"'{repo}'")
+          edit(info, 'arman-org/update-manifests/main/arman-vpn-client/updates.json',
+               f'{repo}/main/.github/updates.json')
+          edit(info, 'arman-org/update-manifests@main/arman-vpn-client/updates.json',
+               f'{repo}@main/.github/updates.json')
+          edit('core/internal/update/update.go',
+               'github.com/armanlife/arman-vpn-client/releases', f'github.com/{repo}/releases')
+
+          # 4) icon: a white V with a purple-blue gradient behind it
+          V = [(.18,.24),(.34,.24),(.50,.64),(.66,.24),(.82,.24),(.58,.80),(.42,.80)]
+          def gradient(n):
+              a, b = (124,58,237), (6,182,212)
+              g = Image.new('RGBA', (n, n))
+              d = ImageDraw.Draw(g)
+              for i in range(2 * n):
+                  k = i / (2 * n - 1)
+                  d.line([(i, 0), (0, i)], width=2,
+                         fill=tuple(int(x + (y - x) * k) for x, y in zip(a, b)) + (255,))
+              return g
+          def mark(img, scale):
+              n = img.width
+              ImageDraw.Draw(img).polygon(
+                  [((.5 + (x-.5)*scale)*n, (.52 + (y-.52)*scale)*n) for x, y in V], fill='white')
+              return img
+          def tile(n):
+              big = mark(gradient(n * 4), 1.0)
+              mask = Image.new('L', big.size, 0)
+              ImageDraw.Draw(mask).rounded_rectangle([0, 0, n*4-1, n*4-1], radius=n, fill=255)
+              big.putalpha(mask)
+              return big.resize((n, n), Image.LANCZOS)
+
+          res = P('app/android/app/src/main/res')
+          for p in res.glob('mipmap-*/*.png'):
+              n = Image.open(p).width
+              if p.name == 'ic_launcher.png':
+                  img = tile(n)
+              elif p.name == 'ic_launcher_background.png':
+                  img = gradient(n * 4).resize((n, n), Image.LANCZOS)
+              else:
+                  img = mark(Image.new('RGBA', (n*4, n*4)), .62).resize((n, n), Image.LANCZOS)
+              img.save(p)
+          logo = P('app/assets/logo.png')
+          tile(Image.open(logo).width).save(logo)
+          banner = res / 'drawable-xhdpi/banner.png'
+          b = Image.new('RGBA', (320, 180), (15, 18, 40, 255))
+          b.alpha_composite(tile(120), (100, 30)); b.save(banner)
+
+          # status bar and themed icons
+          for name in ('ic_stat_logo.xml', 'ic_launcher_monochrome.xml'):
+              size = 24 if 'stat' in name else 108
+              s = 1.0 if 'stat' in name else .6
+              pts = ' L'.join(f'{(.5+(x-.5)*s)*size:.2f},{(.52+(y-.52)*s)*size:.2f}' for x, y in V)
+              (res / 'drawable' / name).write_text(
+                  '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+                  f'    android:width="{size}dp" android:height="{size}dp"\n'
+                  f'    android:viewportWidth="{size}" android:viewportHeight="{size}">\n'
+                  f'    <path android:fillColor="#FFFFFFFF" android:pathData="M{pts} Z" />\n'
+                  '</vector>\n', encoding='utf-8')
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: NDK and gomobile
+        run: |
+          ndk="$(sed -n 's/.*ndkVersion = "\(.*\)".*/\1/p' app/android/app/build.gradle.kts)"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+          go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION" "golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION"
+
+      # Optional: your own signing key (without it, a temporary debug key)
+      - name: Release key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then exit 0; fi
+          printf '%s' "$KEYSTORE" | base64 -d > app/android/release.jks
+          printf 'storeFile=../release.jks\nstorePassword=%s\nkeyAlias=release\nkeyPassword=%s\n' "$PASSWORD" "$PASSWORD" > app/android/key.properties
+
+      - name: WARP engine
+        uses: ./.github/actions/warp-engine
+        with:
+          platforms: android-arm64-v8a.tar.gz=android-arm64-v8a android-armeabi-v7a.tar.gz=android-armeabi-v7a android-x86_64.tar.gz=android-x86_64
+
+      - name: Build APK
+        run: |
+          v="$(sed -n 's/^version:[[:space:]]*\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' app/pubspec.yaml)"
+          mkdir -p app/android/app/libs out
+          (cd core && gomobile bind -target=android -androidapi 24 -trimpath \
+            -ldflags "-s -w -X github.com/armanlife/arman-vpn-client/core/internal/version.Current=$v" \
+            -o ../app/android/app/libs/core.aar ./mobile)
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            install -D -m 0755 "third_party/aether/android-$abi/aether" "app/android/app/src/main/jniLibs/$abi/libaether.so"
+          done
+          cd app
+          flutter pub get
+          flutter build apk --release --split-per-abi --dart-define=APP_VERSION=$v
+          for abi in arm64-v8a armeabi-v7a; do
+            cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "../out/V3NIX-VPN-$abi.apk"
+          done
+          flutter build apk --release --dart-define=APP_VERSION=$v
+          cp build/app/outputs/flutter-apk/app-release.apk ../out/V3NIX-VPN-universal.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: V3NIX-VPN
+          path: out/*.apk
+          if-no-files-found: error
