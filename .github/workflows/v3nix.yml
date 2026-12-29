@@ -18,11 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install Pillow
+        run: python3 -m pip install --break-system-packages pillow
+
       - name: Rebrand to V3NIX VPN
         shell: python
         run: |
-          import os, pathlib, re, subprocess, sys
-          subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--break-system-packages', 'pillow'], check=True)
+          import os, pathlib, sys
           from PIL import Image, ImageDraw
           P = pathlib.Path
           repo = os.environ['GITHUB_REPOSITORY']
