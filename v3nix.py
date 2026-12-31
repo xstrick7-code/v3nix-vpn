@@ -556,3 +556,7 @@ edit(api, '\tif !warpActive.Load() {\n\t\t// Mozilla works now',
 	}
 	if !warpActive.Load() {
 		// Mozilla works now''')
+
+# 10) Release files under V3NIX names.
+for path in ('app/lib/core/updates.dart', 'app/lib/app_info.dart'):
+    edit(path, 'Arman-VPN-', 'V3NIX-VPN-')
