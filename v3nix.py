@@ -38,11 +38,13 @@ edit('core/internal/update/update.go',
 DART = r'''import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../core/models.dart';
 import '../l10n/app_localizations.dart';
 import 'format.dart';
+import 'v3nix_extra.dart';
 import 'widgets.dart';
 
 const _violet = Color(0xFFA855F7);
@@ -320,7 +322,15 @@ class _PinPainter extends CustomPainter {
 
 /// Connection time and the data downloaded and uploaded in this connection.
 class V3nixStats extends StatefulWidget {
-  const V3nixStats({super.key, this.startedAt, this.traffic});
+  const V3nixStats({
+    super.key,
+    this.startedAt,
+    this.traffic,
+    this.dataDir = '',
+    this.code = '',
+  });
+  final String dataDir;
+  final String code;
   final DateTime? startedAt;
   final Traffic? traffic;
   @override
@@ -329,6 +339,8 @@ class V3nixStats extends StatefulWidget {
 
 class _V3nixStatsState extends State<V3nixStats> {
   static DateTime? _seen;
+  static DateTime? _buzzed;
+  static final List<int> _rates = [];
   late final Timer _tick;
 
   // The core counts since it started; a new connection counts from zero.
@@ -359,7 +371,22 @@ class _V3nixStatsState extends State<V3nixStats> {
   void initState() {
     super.initState();
     _seen ??= DateTime.now();
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+    // One vibration for each new connection, not on every return to the page.
+    final start = widget.startedAt ?? _seen;
+    if (start != _buzzed) {
+      _buzzed = start;
+      _rates.clear();
+      HapticFeedback.vibrate();
+    }
+    _tick = Timer.periodic(const Duration(seconds: 1), (timer) {
+      _rates.add(widget.traffic?.downRate ?? 0);
+      if (_rates.length > 60) _rates.removeAt(0);
+      if (timer.tick % 10 == 1) {
+        final (down, up) = _totals();
+        saveHistory(widget.dataDir, widget.startedAt ?? _seen!, widget.code, down, up);
+      }
+      setState(() {});
+    });
   }
 
   @override
@@ -431,6 +458,12 @@ class _V3nixStatsState extends State<V3nixStats> {
               const SizedBox(width: 10),
               total(Icons.arrow_upward_rounded, l.usageUp, up),
             ],
+          ),
+          const SizedBox(height: 6),
+          SizedBox(
+            height: 36,
+            width: double.infinity,
+            child: CustomPaint(painter: V3nixGraph(List.of(_rates))),
           ),
         ],
       ),
@@ -504,6 +537,8 @@ phone = phone.replace(mark, """              if (connected)
                 V3nixStats(
                   startedAt: status.proxy?.startedAt,
                   traffic: status.traffic,
+                  dataDir: status.dataDir,
+                  code: place.flag,
                 ),
 """ + mark, 1)
 P(home).write_text(head + phone, encoding='utf-8')
@@ -560,3 +595,323 @@ edit(api, '\tif !warpActive.Load() {\n\t\t// Mozilla works now',
 # 10) Release files under V3NIX names.
 for path in ('app/lib/core/updates.dart', 'app/lib/app_info.dart'):
     edit(path, 'Arman-VPN-', 'V3NIX-VPN-')
+
+# 11) Telegram channel button beside the name on the home page.
+t = P(home).read_text(encoding='utf-8')
+start = t.index('class _PhoneHome ')
+a = t.index('l.appTitle,', t.index('const AppLogo(size: 28),', start))
+b = t.index('\n                ],\n              ),', a)
+t = t[:b] + """
+                  const Spacer(),
+                  IconButton(
+                    tooltip: 'Telegram',
+                    icon: const Icon(Icons.telegram, color: Color(0xFFA855F7)),
+                    onPressed: () => openLink(context, 'https://t.me/v3nixvpn'),
+                  ),""" + t[b:]
+P(home).write_text(t, encoding='utf-8')
+
+# 12) graph, splash, history, speed test and sharing
+P('app/lib/ui/v3nix_extra.dart').write_text(r'''import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../app_info.dart';
+import '../core/models.dart';
+import '../core/updates.dart';
+import 'format.dart';
+import 'widgets.dart';
+
+const _violet = Color(0xFFA855F7);
+
+String _say(BuildContext c, String fa, String en) =>
+    Localizations.localeOf(c).languageCode == 'fa' ? fa : en;
+
+/// The live download graph.
+class V3nixGraph extends CustomPainter {
+  V3nixGraph(this.values);
+  final List<int> values;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (values.length < 2) return;
+    var top = 1;
+    for (final v in values) {
+      if (v > top) top = v;
+    }
+    final line = Path();
+    for (var i = 0; i < values.length; i++) {
+      final x = size.width * i / (values.length - 1);
+      final y = size.height - 2 - (size.height - 4) * values[i] / top;
+      i == 0 ? line.moveTo(x, y) : line.lineTo(x, y);
+    }
+    final area = Path.from(line)
+      ..lineTo(size.width, size.height)
+      ..lineTo(0, size.height)
+      ..close();
+    canvas.drawPath(area, Paint()..color = const Color(0x33A855F7));
+    canvas.drawPath(
+      line,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..color = _violet,
+    );
+  }
+
+  @override
+  bool shouldRepaint(V3nixGraph old) => true;
+}
+
+List<Map<String, dynamic>> _readHistory(String dir) {
+  try {
+    final text = File('$dir/v3nix_history.json').readAsStringSync();
+    return (jsonDecode(text) as List).cast<Map<String, dynamic>>();
+  } catch (_) {
+    return [];
+  }
+}
+
+/// Adds the running connection to the history, or brings it up to date.
+void saveHistory(String dir, DateTime start, String code, int down, int up) {
+  if (dir.isEmpty) return;
+  try {
+    final id = start.toIso8601String();
+    final list = _readHistory(dir)..removeWhere((e) => e['start'] == id);
+    list.insert(0, {
+      'start': id,
+      'seconds': DateTime.now().difference(start).inSeconds,
+      'code': code,
+      'down': down,
+      'up': up,
+    });
+    File('$dir/v3nix_history.json')
+        .writeAsStringSync(jsonEncode(list.take(50).toList()));
+  } catch (_) {
+    // The history is a convenience: a full disk must not break the page.
+  }
+}
+
+/// History, speed test and sharing, beside the name on the home page.
+class V3nixMenu extends StatelessWidget {
+  const V3nixMenu({super.key, required this.status});
+  final CoreStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<int>(
+      icon: const Icon(Icons.more_vert, color: _violet),
+      onSelected: (v) {
+        if (v == 0) {
+          showDialog<void>(
+            context: context,
+            builder: (_) => _SpeedTest(updateProxy(status)),
+          );
+        } else if (v == 1) {
+          _history(context);
+        } else {
+          final link = 'https://github.com/$githubRepo/releases/latest';
+          Clipboard.setData(ClipboardData(text: link));
+          openLink(
+            context,
+            'https://t.me/share/url?url=${Uri.encodeComponent(link)}'
+            '&text=V3NIX%20VPN',
+          );
+        }
+      },
+      itemBuilder: (context) => [
+        PopupMenuItem(value: 0, child: Text(_say(context, 'تست سرعت', 'Speed test'))),
+        PopupMenuItem(value: 1, child: Text(_say(context, 'تاریخچه', 'History'))),
+        PopupMenuItem(value: 2, child: Text(_say(context, 'معرفی به دوستان', 'Share with friends'))),
+      ],
+    );
+  }
+
+  void _history(BuildContext context) {
+    final list = _readHistory(status.dataDir);
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(_say(context, 'تاریخچه', 'History')),
+        content: SizedBox(
+          width: 360,
+          height: 420,
+          child: list.isEmpty
+              ? Center(child: Text(_say(context, 'هنوز چیزی نیست', 'Nothing yet')))
+              : ListView(
+                  children: [
+                    for (final e in list)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: CountryFlag(code: '${e['code']}', width: 32),
+                        title: Text(
+                          '${e['start']}'.substring(0, 16).replaceFirst('T', '  '),
+                          textDirection: TextDirection.ltr,
+                        ),
+                        subtitle: Text(
+                          '${Duration(seconds: e['seconds'] as int).toString().split('.').first}'
+                          '  ↓ ${formatBytes(e['down'] as int)}'
+                          '  ↑ ${formatBytes(e['up'] as int)}',
+                          textDirection: TextDirection.ltr,
+                        ),
+                      ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Measures through the VPN's own proxy: the app's direct traffic skips it.
+class _SpeedTest extends StatefulWidget {
+  const _SpeedTest(this.proxy);
+  final String? proxy;
+  @override
+  State<_SpeedTest> createState() => _SpeedTestState();
+}
+
+class _SpeedTestState extends State<_SpeedTest> {
+  final _client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  double? _down;
+  double? _up;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.proxy != null) _run();
+  }
+
+  @override
+  void dispose() {
+    _client.close(force: true);
+    super.dispose();
+  }
+
+  void _show(VoidCallback change) {
+    if (mounted) setState(change);
+  }
+
+  Future<void> _run() async {
+    _client.findProxy = (_) => 'PROXY ${widget.proxy}';
+    try {
+      var clock = Stopwatch()..start();
+      final get = await _client.getUrl(
+        Uri.parse('https://speed.cloudflare.com/__down?bytes=25000000'),
+      );
+      final answer = await get.close();
+      if (answer.statusCode != 200) throw const HttpException('refused');
+      var bytes = 0;
+      await for (final part in answer.timeout(const Duration(seconds: 15))) {
+        bytes += part.length;
+        _show(() => _down = bytes * 8 / clock.elapsedMicroseconds);
+        if (clock.elapsed.inSeconds >= 8) break;
+      }
+      clock = Stopwatch()..start();
+      const size = 4000000;
+      final post = await _client.postUrl(
+        Uri.parse('https://speed.cloudflare.com/__up'),
+      );
+      post.contentLength = size;
+      post.add(List<int>.filled(size, 0));
+      final done = await post.close().timeout(const Duration(seconds: 60));
+      if (done.statusCode != 200) throw const HttpException('refused');
+      await done.drain<void>();
+      _show(() => _up = size * 8 / clock.elapsedMicroseconds);
+    } catch (_) {
+      _show(() => _failed = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    String mbps(double? v) => v == null ? '…' : '${v.toStringAsFixed(1)} Mbps';
+    return AlertDialog(
+      title: Text(_say(context, 'تست سرعت', 'Speed test')),
+      content: widget.proxy == null
+          ? Text(_say(context, 'اول وصل شو (پروکسی بدون رمز)', 'Connect first (proxy without a password)'))
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('↓ ${mbps(_down)}', textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 30, color: _violet)),
+                Text('↑ ${mbps(_up)}', textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 22)),
+                if (_failed) Text(_say(context, 'تست ناموفق بود', 'The test failed')),
+              ],
+            ),
+    );
+  }
+}
+
+/// A short opening screen with the logo.
+class V3nixSplash extends StatefulWidget {
+  const V3nixSplash({super.key, required this.child});
+  final Widget child;
+  @override
+  State<V3nixSplash> createState() => _V3nixSplashState();
+}
+
+class _V3nixSplashState extends State<V3nixSplash> {
+  bool _fading = false;
+  bool _gone = false;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer(const Duration(milliseconds: 1500), () {
+      setState(() => _fading = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      textDirection: TextDirection.ltr,
+      fit: StackFit.expand,
+      children: [
+        widget.child,
+        if (!_gone)
+          IgnorePointer(
+            ignoring: _fading,
+            child: AnimatedOpacity(
+              opacity: _fading ? 0 : 1,
+              duration: const Duration(milliseconds: 400),
+              onEnd: () => setState(() => _gone = true),
+              child: ColoredBox(
+                color: Colors.black,
+                child: Center(
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween(begin: 0.6, end: 1),
+                    duration: const Duration(milliseconds: 900),
+                    curve: Curves.easeOutBack,
+                    builder: (context, v, child) => Transform.scale(scale: v, child: child),
+                    child: Image.asset('assets/logo.png', width: 220),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+''', encoding='utf-8')
+t = P(home).read_text(encoding='utf-8')
+mark = "onPressed: () => openLink(context, 'https://t.me/v3nixvpn'),\n                  ),"
+assert mark in t
+t = t.replace(mark, mark + '\n                  V3nixMenu(status: status),', 1)
+t = t.replace("import 'v3nix.dart';", "import 'v3nix.dart';\nimport 'v3nix_extra.dart';")
+P(home).write_text(t, encoding='utf-8')
+main = 'app/lib/main.dart'
+edit(main, 'runApp(VpnApp(core: core, settings: settings));',
+     'runApp(V3nixSplash(child: VpnApp(core: core, settings: settings)));')
+edit(main, "import 'ui/app.dart';", "import 'ui/app.dart';\nimport 'ui/v3nix_extra.dart';")
